@@ -190,9 +190,13 @@ pub(crate) enum ThrottleScope {
 /// - One request every 2 s, no burst; retries go through the limiter.
 /// - Search refusals pause only searches for at least 30 s. User-Agent
 ///   refusals end the call and suspend that identity for at least 5 min.
-/// - Global refusals pause the host for 2, 4, 8, 15, 30 and then 60 s,
-///   subject to longer server delays and existing spacing. The next
-///   successful probe resets the sequence without raising the IP interval.
+/// - Global refusals pause the host for 3, 5, 9, 15, 31 and then 61 s,
+///   subject to longer server delays and existing spacing. The pauses only
+///   start to grow after five in a row if they carry a `Retry-After`. The
+///   next successful probe resets the sequence without raising the IP
+///   interval. The pauses are odd because MusicBrainz counts requests in
+///   windows of two seconds and refuses everything once a window is full:
+///   an even pause leads to the same point of a later window.
 /// - IP refusals prevent recovery for 60 s. IP and unknown refusals double the host
 ///   interval, up to 8 s. It is halved back towards
 ///   2 s after 10 consecutive successes, or by a success 15 s after the

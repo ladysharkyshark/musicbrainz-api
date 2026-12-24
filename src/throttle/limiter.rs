@@ -165,7 +165,7 @@ struct State {
     pending: Vec<Pending>,
     next_pending: u64,
     // A server-wide pause must not inflate the IP interval.
-    global: Option<(Instant, Duration)>,
+    global: Option<GlobalPause>,
     last_global: Option<Instant>,
     search_until: Option<Instant>,
     agents: Vec<(Option<String>, Instant)>,
@@ -178,6 +178,44 @@ struct State {
     /// applies the strictest one.
     demands: Vec<(u64, LimiterConfig)>,
     next_demand: u64,
+}
+
+/// Seconds to wait after a global refusal.
+///
+/// MusicBrainz counts everyone's requests in windows of two seconds. Once a
+/// window is full, it refuses the rest of them until the next one starts. An
+/// even number of seconds would lead to the same point of a later window,
+/// and to the next refusal. An odd one leads to the other half.
+const GLOBAL_PAUSES: [u64; 7] = [1, 3, 5, 9, 15, 31, 61];
+
+/// Global refusals in a row before the pauses get longer, if the server says
+/// when to come back. More of them look like an outage.
+const PATIENT_REFUSALS: u32 = 5;
+
+/// The pause after this many global refusals in a row, never shorter than the
+/// normal `spacing`.
+fn global_gap(refusals: u32, spacing: Duration, retry_after: Duration) -> Duration {
+    let patience = if retry_after.is_zero() {
+        1
+    } else {
+        PATIENT_REFUSALS
+    };
+    let longer = usize::try_from(refusals.saturating_sub(patience)).unwrap_or(usize::MAX);
+    let pauses = GLOBAL_PAUSES
+        .into_iter()
+        .filter(|pause| *pause >= spacing.as_secs())
+        .take(longer.saturating_add(1));
+    let seconds = pauses.last().unwrap_or_default();
+    Duration::from_secs(seconds).max(spacing)
+}
+
+/// A pause after the server was too busy for a request.
+#[derive(Debug, Clone, Copy)]
+struct GlobalPause {
+    until: Instant,
+    gap: Duration,
+    /// Refusals in a row, one per probe.
+    refusals: u32,
 }
 
 /// A reserved slot waiting to be sent.
@@ -595,8 +633,8 @@ impl Limiter {
     ) -> Transition {
         let mut st = self.lock();
         // A late response from an earlier slot cannot cancel a pause.
-        if let (Adjust::Success, Some((until, _))) = (adjust, st.global) {
-            if now < until {
+        if let (Adjust::Success, Some(pause)) = (adjust, st.global) {
+            if now < pause.until {
                 return Transition::Unchanged;
             }
             st.global = None;
@@ -688,7 +726,7 @@ impl Limiter {
             queued: self.queued.load(Ordering::Relaxed),
             interval: st
                 .global
-                .map_or(st.spacing(), |(_, gap)| gap.max(st.spacing())),
+                .map_or(st.spacing(), |pause| pause.gap.max(st.spacing())),
             mode: if st.probe.is_some() {
                 ThrottleMode::Saturated
             } else if st.global.is_some() || st.interval > st.config.base_interval {
@@ -774,27 +812,26 @@ impl State {
     fn pause_global(&mut self, now: Instant, retry_after: Duration) -> Transition {
         self.expire_global(now);
         self.last_global = Some(now);
+        let previous = self.global.unwrap_or(GlobalPause {
+            until: now,
+            gap: Duration::ZERO,
+            refusals: 0,
+        });
         // Count one step per probe, even if several in-flight requests fail.
-        let seconds = match self.global {
-            Some((until, gap)) if now < until => gap.as_secs(),
-            None => 2,
-            Some((_, gap)) => match gap.as_secs() {
-                2 => 4,
-                4 => 8,
-                8 => 15,
-                15 => 30,
-                _ => 60,
-            },
+        let (gap, refusals) = if now < previous.until {
+            (previous.gap, previous.refusals)
+        } else {
+            let refusals = previous.refusals.saturating_add(1);
+            (global_gap(refusals, self.spacing(), retry_after), refusals)
         };
-        let gap = Duration::from_secs(seconds);
-        let delay = gap.max(self.spacing());
-        let end = add(now, delay.max(retry_after));
-        let end = self.global.map_or(end, |(until, _)| end.max(until));
-        self.global = Some((end, gap));
+        let end = add(now, gap.max(retry_after)).max(previous.until);
+        self.global = Some(GlobalPause {
+            until: end,
+            gap,
+            refusals,
+        });
         self.hold(now, end);
-        Transition::SlowedDown {
-            new_interval: delay,
-        }
+        Transition::SlowedDown { new_interval: gap }
     }
 
     /// Apply a targeted suspension, or return the delay for a host-wide slowdown.
@@ -924,11 +961,33 @@ mod tests {
     }
 
     #[test]
+    fn global_gaps_are_odd_and_never_below_the_spacing() {
+        let gaps = |spacing, retry_after| {
+            [1, 5, 6, 7, 8, 9, 10, 11, u32::MAX]
+                .map(|refusals| global_gap(refusals, spacing, retry_after).as_millis() / 100)
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            gaps(BASE, second),
+            [30, 30, 50, 90, 150, 310, 610, 610, 610]
+        );
+        assert_eq!(
+            gaps(ms(1100), second),
+            [11, 11, 30, 50, 90, 150, 310, 610, 610]
+        );
+        assert_eq!(
+            gaps(BASE, Duration::ZERO),
+            [30, 310, 610, 610, 610, 610, 610, 610, 610]
+        );
+        assert_eq!(gaps(BASE * 60, second), [1200; 9]);
+    }
+
+    #[test]
     fn five_quiet_minutes_reset_global_backoff_but_not_retry_after() {
         let start = Instant::now();
-        for (elapsed, expected) in [(299, 8), (300, 2)] {
+        for (elapsed, expected) in [(299, 9), (300, 3)] {
             let l = Limiter::new(LimiterConfig::default());
-            for t in [0, 2, 2 + elapsed] {
+            for t in [0, 3, 3 + elapsed] {
                 l.record_scoped(
                     Adjust::SlowDown { min_wait: None },
                     start + Duration::from_secs(t),
@@ -1457,23 +1516,23 @@ mod tests {
         let a = hold(&l, t0);
         let b = hold(&l, t0);
         assert_eq!((a.wait(), b.wait()), (BASE, BASE * 2));
-        // Paused until 2.3 s, while `a` waits for 2 s and `b` for 4 s.
+        // Paused until 3.3 s, while `a` waits for 2 s and `b` for 4 s.
         l.record_scoped(
             Adjust::SlowDown { min_wait: None },
             t0 + ms(300),
             RateLimitScope::Global,
             None,
         );
-        assert_eq!(a.remaining(t0 + BASE), ms(300));
-        assert_eq!(b.remaining(t0 + BASE * 2), ms(300));
-        assert_eq!(b.remaining(t0 + BASE * 2 + ms(300)), Duration::ZERO);
+        assert_eq!(a.remaining(t0 + BASE), ms(1300));
+        assert_eq!(b.remaining(t0 + BASE * 2), ms(1300));
+        assert_eq!(b.remaining(t0 + BASE * 2 + ms(1300)), Duration::ZERO);
         // A later caller comes after them, not inside the pause.
         let c = hold(&l, t0);
-        assert_eq!(c.wait(), BASE * 3 + ms(300));
+        assert_eq!(c.wait(), BASE * 3 + ms(1300));
         // The last moved slot, dropped, is given back.
         drop(c);
         drop(b);
-        assert_eq!(hold(&l, t0).wait(), BASE * 2 + ms(300));
+        assert_eq!(hold(&l, t0).wait(), BASE * 2 + ms(1300));
         drop(a);
     }
 

@@ -1554,7 +1554,7 @@ mod tests {
             deadline: Duration::from_secs(300),
             ..settings()
         }));
-        let headers = &[("x-ratelimit-zone", "global"), ("retry-after", "1")][..];
+        let headers = &[("x-ratelimit-zone", "global")][..];
         let mut script: Vec<_> = (0..7).map(|_| Resp(503, headers)).collect();
         script.push(Resp(200, &[]));
         let r = run_shared(&shared, Method::Get, script, start);
@@ -1563,7 +1563,7 @@ mod tests {
             .windows(2)
             .map(|pair| pair[1].0.duration_since(pair[0].0))
             .collect();
-        assert_eq!(gaps, [2, 4, 8, 15, 30, 60, 60].map(Duration::from_secs));
+        assert_eq!(gaps, [3, 5, 9, 15, 31, 61, 61].map(Duration::from_secs));
         let stats = shared.limiter.as_ref().unwrap().stats();
         assert_eq!(stats.interval, Duration::from_secs(2));
         assert_eq!(stats.mode, ThrottleMode::Nominal);
@@ -1573,7 +1573,74 @@ mod tests {
             vec![Resp(503, headers), Resp(200, &[])],
             start + Duration::from_secs(200),
         );
-        assert_eq!(next.elapsed, Duration::from_secs(2));
+        assert_eq!(next.elapsed, Duration::from_secs(3));
+    }
+
+    /// MusicBrainz counts everyone's requests in windows of two seconds, and
+    /// refuses all of them once a window is full. A call must not come back
+    /// at the same point of every window.
+    #[test]
+    fn global_refusals_do_not_repeat_in_every_window() {
+        let window = Duration::from_secs(2).as_millis();
+        for interval in [1100, 1500, 2000, 2500, 4000] {
+            for offset in (1000..2000).step_by(50) {
+                let shared = Arc::new(Shared::new(Settings {
+                    throttle: Throttle::isolated().with_interval(Duration::from_millis(interval)),
+                    ..settings()
+                }));
+                let request = HttpRequest::new(Method::Get, "https://musicbrainz.org/ws/2/x");
+                let start = Instant::now();
+                let limit = shared.settings.deadline;
+                let mut call = Call::new(shared, request, None, start, limit);
+                let (mut passed, mut refusals) = (Duration::ZERO, 0);
+                let mut event = Event::Ready;
+                loop {
+                    match call.advance(event, Clock::at(start + passed)) {
+                        Step::Wait(d) => {
+                            passed += d;
+                            event = Event::Ready;
+                        }
+                        Step::Send(..) => {
+                            let headers = [("x-ratelimit-zone", "global"), ("retry-after", "1")];
+                            let is_full = (passed.as_millis() + offset) % window >= 1000;
+                            refusals += u32::from(is_full);
+                            event = Event::Response(RawResponse::new(
+                                if is_full { 503 } else { 200 },
+                                headers.into_iter().filter(|_| is_full).collect(),
+                                vec![],
+                            ));
+                            passed += Duration::from_millis(20);
+                        }
+                        Step::Done(result) => {
+                            assert!(result.is_ok());
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    refusals <= 2,
+                    "{refusals} with {interval} ms, {offset} ms into a window"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn global_refusals_with_retry_after_escalate_late() {
+        let start = Instant::now();
+        let shared = Arc::new(Shared::new(Settings {
+            deadline: Duration::from_secs(300),
+            ..settings()
+        }));
+        let headers = &[("x-ratelimit-zone", "global"), ("retry-after", "1")][..];
+        let mut script: Vec<_> = (0..8).map(|_| Resp(503, headers)).collect();
+        script.push(Resp(200, &[]));
+        let r = run_shared(&shared, Method::Get, script, start);
+        let pairs = r.sent.windows(2);
+        let gaps: Vec<_> = pairs
+            .map(|pair| pair[1].0.duration_since(pair[0].0).as_secs())
+            .collect();
+        assert_eq!(gaps, [3, 3, 3, 3, 3, 5, 9, 15]);
     }
 
     #[test]
@@ -1663,7 +1730,7 @@ mod tests {
     #[test]
     fn queued_calls_keep_their_place_after_a_global_refusal() {
         let shared = Arc::new(Shared::new(Settings {
-            deadline: Duration::from_secs(11),
+            deadline: Duration::from_secs(12),
             ..settings()
         }));
         let start = Instant::now();
@@ -1674,11 +1741,11 @@ mod tests {
         }
         let ms = Duration::from_millis;
         // Slots at 0, 2, 4, 6 and 8 s; the refusal at 0.3 s pauses the host
-        // until 2.3 s: the queue moves by 0.3 s, in the same order, and the
+        // until 3.3 s: the queue moves by 1.3 s, in the same order, and the
         // refused call retries after it.
         let sends: Vec<_> = runs.iter().map(|(sends, _)| sends.clone()).collect();
-        assert_eq!(sends[0], [ms(0), ms(10_300)]);
-        for (i, slot) in [(1, 2_300), (2, 4_300), (3, 6_300), (4, 8_300)] {
+        assert_eq!(sends[0], [ms(0), ms(11_300)]);
+        for (i, slot) in [(1, 3_300), (2, 5_300), (3, 7_300), (4, 9_300)] {
             assert_eq!(sends[i], [ms(slot)], "call {i}");
         }
         assert_eq!(shared.limiter.as_ref().unwrap().stats().queued, 0);
@@ -1722,7 +1789,7 @@ mod tests {
                 Resp(200, &[]),
             ],
         );
-        assert_eq!(global.elapsed, Duration::from_secs(2));
+        assert_eq!(global.elapsed, Duration::from_secs(3));
         let shared = Arc::new(Shared::new(settings()));
         let start = Instant::now();
         let limiter = shared.limiter.as_ref().unwrap();

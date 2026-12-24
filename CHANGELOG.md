@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Calls no longer run into one global refusal after the other while
+  MusicBrainz is busy. The server counts everyone's requests in windows of
+  two seconds and refuses all of them once a window is full. The pauses of
+  2, 4, 8, 30 and 60 seconds led to the same point of a later window. They
+  are now 3, 5, 9, 15, 31 and 61 seconds, and only grow after five refusals
+  in a row if those carry a `Retry-After`.
+
+### Added
+
+- `cargo xtask stress simulate --scenario busy-server`: a server that is
+  too busy for the last part of every two seconds.
+
 ## [0.5.7] - 2026-12-22
 
 ### Fixed

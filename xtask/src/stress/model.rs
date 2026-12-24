@@ -39,6 +39,10 @@ impl World {
             "strict-rate" if self.last.is_some_and(|s| t.saturating_sub(s) < 1000) => 503,
             "shared-ip" if t % 3700 < 1000 => 503,
             "random-refusals" if x % 100 < c.refusal_percent => 503,
+            "busy-server" if t % 2000 >= 20 * (100 - c.refusal_percent) => {
+                retry = 1;
+                503
+            }
             "temporary-ban" if t >= 5000 && t - 5000 < c.ban_ms => 503,
             "recovery" if t < c.ban_ms => 503,
             "unstable" if t % 90000 >= 60000 => 503,

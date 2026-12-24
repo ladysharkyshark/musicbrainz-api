@@ -41,6 +41,7 @@ The server models are hypotheses. They do not predict the real service.
 | strict-rate | Reject within one second of the last accepted start |
 | shared-ip | Another client occupies one second every 3.7 seconds |
 | random-refusals | Seeded 503 responses, `--refusal-percent` defaults to 10 |
+| busy-server | Refuse for the last `--refusal-percent` of every 2 s, with global scope and a one-second Retry-After |
 | temporary-ban, recovery | Refuse for `--ban` (default 60 s) starting at 5 s or immediately |
 | overloaded | Increasing latency, then refusals in the last quarter of each minute |
 | unstable | Refuse for the final 30 s of each 90 s cycle |

@@ -12,6 +12,7 @@ const SCENARIOS: &[&str] = &[
     "strict-rate",
     "shared-ip",
     "random-refusals",
+    "busy-server",
     "temporary-ban",
     "overloaded",
     "slow-server",
