@@ -1080,6 +1080,30 @@ mod tests {
         );
     }
 
+    /// Requests in flight when the server became busy are refused together:
+    /// one step of the back-off, not one each.
+    #[test]
+    fn refusals_during_a_global_pause_do_not_lengthen_the_next_one() {
+        let l = Limiter::new(LimiterConfig::default());
+        let t0 = Instant::now();
+        let refuse = |at| {
+            l.record_scoped(
+                Adjust::SlowDown { min_wait: None },
+                at,
+                RateLimitScope::Global,
+                None,
+            )
+        };
+        let pause = |ms| Transition::Paused {
+            pause: Duration::from_millis(ms),
+        };
+        assert_eq!(refuse(t0), pause(3_000));
+        assert_eq!(refuse(t0), pause(3_000));
+        assert_eq!(refuse(t0 + ms(500)), pause(3_000));
+        // The probe after the pause is refused too: the next step.
+        assert_eq!(refuse(t0 + ms(3_500)), pause(5_000));
+    }
+
     #[cfg(feature = "tracing")]
     #[test]
     fn refusals_are_summarised_once_per_window() {
