@@ -89,6 +89,9 @@ pub(crate) struct Call {
     rng: u64,
     #[cfg(feature = "tracing")]
     trace: (u64, Instant),
+    /// The last response was a refusal and the request was not sent again yet.
+    #[cfg(feature = "tracing")]
+    refused: bool,
     /// Token source of an authenticated request; `None` for a public one.
     auth: Option<Auth>,
     /// Token of the attempt in flight, to tell the source which one a
@@ -131,6 +134,8 @@ impl Call {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 (NEXT.fetch_add(1, Ordering::Relaxed), start)
             },
+            #[cfg(feature = "tracing")]
+            refused: false,
             auth,
             sent_token: None,
             auth_retried: false,
@@ -309,6 +314,12 @@ impl Call {
                 Err(e) => return self.finish(Err(Error::Token(e))),
             }
         }
+        #[cfg(feature = "tracing")]
+        if std::mem::take(&mut self.refused) {
+            if let Some(limiter) = &self.shared.limiter {
+                limiter.tally_retry();
+            }
+        }
         self.attempts = self.attempts.saturating_add(1);
         self.state = State::InFlight;
         let settings = &self.shared.settings;
@@ -402,12 +413,15 @@ impl Call {
             self.scope = RateLimitScope::from_headers(&resp.headers);
             self.zone = RateLimitScope::raw_zone(&resp.headers).map(str::to_owned);
             #[cfg(feature = "tracing")]
-            tracing::debug!(
-                target: "musicbrainz_api::throttle",
-                scope = ?self.scope,
-                zone = self.zone.as_deref().unwrap_or(""),
-                "throttle.refused"
-            );
+            {
+                self.refused = true;
+                tracing::debug!(
+                    target: "musicbrainz_api::throttle",
+                    scope = ?self.scope,
+                    zone = self.zone.as_deref().unwrap_or(""),
+                    "throttle.refused"
+                );
+            }
         }
         self.report(
             Outcome {
@@ -578,16 +592,12 @@ impl Call {
         } else {
             limiter.record(adjust, now)
         };
+        #[cfg(feature = "tracing")]
+        self.trace_transition(transition, raw_retry_after);
         if let Adjust::SlowDown { .. } = adjust {
             let stats = limiter.stats();
             let new_interval = stats.interval;
             let saturated = stats.mode == ThrottleMode::Saturated;
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                target: "musicbrainz_api::throttle",
-                interval_ms = u64::try_from(new_interval.as_millis()).unwrap_or(u64::MAX),
-                "throttle.slowdown"
-            );
             if let Some(cb) = &self.shared.settings.on_rate_limited {
                 cb(&RateLimitInfo {
                     host: self.shared.settings.base_url.host().to_owned(),
@@ -600,14 +610,59 @@ impl Call {
             }
         }
         #[cfg(feature = "tracing")]
+        {
+            let refused = matches!(adjust, Adjust::SlowDown { .. });
+            if let Some(summary) = limiter.tally_response(refused, now) {
+                tracing::info!(
+                    target: "musicbrainz_api::throttle",
+                    refused = summary.refused,
+                    retried = summary.retried,
+                    window_s = summary.window.as_secs(),
+                    "throttle.summary"
+                );
+            }
+        }
+        #[cfg(not(feature = "tracing"))]
+        let _: Transition = transition;
+    }
+
+    /// One event per change of the limiter; exactly one warning per refusal.
+    #[cfg(feature = "tracing")]
+    fn trace_transition(&self, transition: Transition, retry_after: Option<Duration>) {
+        let zone = self.zone.as_deref().unwrap_or("");
+        // Left out of the event when the server sent no `Retry-After`.
+        let retry_after_ms = retry_after.map(millis);
         match transition {
+            Transition::SlowedDown {
+                previous_interval,
+                new_interval,
+            } => tracing::warn!(
+                target: "musicbrainz_api::throttle",
+                scope = ?self.scope,
+                zone,
+                retry_after_ms,
+                previous_interval_ms = millis(previous_interval),
+                interval_ms = millis(new_interval),
+                "throttle.slowdown"
+            ),
+            Transition::Paused { pause } => tracing::warn!(
+                target: "musicbrainz_api::throttle",
+                scope = ?self.scope,
+                zone,
+                retry_after_ms,
+                pause_ms = millis(pause),
+                "throttle.paused"
+            ),
             Transition::Recovered { new_interval } => tracing::info!(
                 target: "musicbrainz_api::throttle",
-                interval_ms = u64::try_from(new_interval.as_millis()).unwrap_or(u64::MAX),
+                interval_ms = millis(new_interval),
                 "throttle.recovered"
             ),
             Transition::Saturated { probe_interval } => tracing::warn!(
                 target: "musicbrainz_api::throttle",
+                scope = ?self.scope,
+                zone,
+                retry_after_ms,
                 probe_interval_s = probe_interval.as_secs(),
                 "throttle.saturated: the server keeps refusing requests at the slowest rate; \
                  likely other clients on the same IP address, or server overload"
@@ -616,10 +671,8 @@ impl Call {
                 target: "musicbrainz_api::throttle",
                 "throttle.desaturated"
             ),
-            Transition::Unchanged | Transition::SlowedDown { .. } => {}
+            Transition::Unchanged => {}
         }
-        #[cfg(not(feature = "tracing"))]
-        let _: Transition = transition;
     }
 
     /// Full jitter: uniform in `[0, ceiling(attempt)]` (xorshift64).
@@ -635,6 +688,12 @@ impl Call {
                 .unwrap_or(0),
         )
     }
+}
+
+/// Whole milliseconds, for event fields.
+#[cfg(feature = "tracing")]
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `scheme://authority` of an absolute URL.
@@ -1813,6 +1872,117 @@ mod tests {
         assert_eq!(
             shared.limiter.as_ref().unwrap().stats().mode,
             crate::throttle::ThrottleMode::Slowed
+        );
+    }
+
+    /// Collects the events of the throttle target above `debug`, one line
+    /// each: `message field=value ...`.
+    #[cfg(feature = "tracing")]
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+
+    #[cfg(feature = "tracing")]
+    impl tracing::Subscriber for Events {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target() == "musicbrainz_api::throttle" && *meta.level() <= tracing::Level::INFO
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            use std::fmt::Write as _;
+            #[derive(Default)]
+            struct Line(String, String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    } else {
+                        write!(self.1, " {}={v:?}", f.name()).unwrap();
+                    }
+                }
+            }
+            let mut line = Line::default();
+            event.record(&mut line);
+            let level = event.metadata().level();
+            let text = format!("{level} {}{}", line.0, line.1);
+            self.0.lock().unwrap().push(text);
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(feature = "tracing")]
+    fn traced(run: impl FnOnce()) -> Vec<String> {
+        let events = Events::default();
+        tracing::subscriber::with_default(events.clone(), run);
+        std::mem::take(&mut *events.0.lock().unwrap())
+    }
+
+    #[cfg(feature = "tracing")]
+    const GLOBAL: &[(&str, &str)] = &[("Retry-After", "1"), ("X-RateLimit-Zone", "global")];
+
+    /// A busy server pauses the host without widening the interval: the
+    /// events say so, and a summary counts the refusals.
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn global_refusals_are_traced_as_pauses_then_summarised() {
+        let mut s = settings();
+        s.throttle = s.throttle.with_interval(Duration::from_secs(3));
+        let shared = Arc::new(Shared::new(s));
+        let start = Instant::now();
+        let lines = traced(|| {
+            for minute in 0..3 {
+                let r = run_shared(
+                    &shared,
+                    Method::Get,
+                    vec![Resp(503, GLOBAL), Resp(200, &[])],
+                    start + Duration::from_secs(60 * minute),
+                );
+                assert_eq!(r.result.unwrap().status, 200);
+            }
+        });
+        let paused = "WARN throttle.paused scope=Global zone=\"global\" \
+                      retry_after_ms=1000 pause_ms=3000";
+        assert_eq!(
+            lines,
+            [
+                paused,
+                paused,
+                paused,
+                "INFO throttle.summary refused=2 retried=2 window_s=120",
+            ]
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn a_widened_interval_is_traced_with_its_cause() {
+        let lines = traced(|| {
+            let script = vec![
+                Resp(503, &[("Retry-After", "2"), ("X-RateLimit-Zone", "ip")]),
+                Resp(503, &[]),
+                Resp(503, &[]),
+                Resp(200, &[]),
+            ];
+            assert_eq!(
+                run(settings(), Method::Get, script).result.unwrap().status,
+                200
+            );
+        });
+        assert_eq!(
+            lines,
+            [
+                "WARN throttle.slowdown scope=Ip zone=\"ip\" retry_after_ms=2000 \
+                 previous_interval_ms=2000 interval_ms=4000",
+                "WARN throttle.slowdown scope=Unknown zone=\"\" \
+                 previous_interval_ms=4000 interval_ms=8000",
+                "WARN throttle.paused scope=Unknown zone=\"\" pause_ms=8000",
+            ]
         );
     }
 

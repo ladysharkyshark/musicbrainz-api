@@ -557,16 +557,30 @@ With `tracing`, the rate limiter emits these events under the
 | Event | Level | Fields |
 |---|---|---|
 | `throttle.refused` | debug | `scope`, `zone` |
-| `throttle.slowdown` | warn | `interval_ms` |
+| `throttle.paused` | warn | `scope`, `zone`, `retry_after_ms`, `pause_ms` |
+| `throttle.slowdown` | warn | `scope`, `zone`, `retry_after_ms`, `previous_interval_ms`, `interval_ms` |
 | `throttle.recovered` | info | `interval_ms` |
-| `throttle.saturated` | warn | `probe_interval_s` |
+| `throttle.saturated` | warn | `scope`, `zone`, `retry_after_ms`, `probe_interval_s` |
 | `throttle.desaturated` | info | |
+| `throttle.summary` | info | `refused`, `retried`, `window_s` |
 | cross-process coordination unavailable | warn | `path`, `error`, `retry_in_s` |
 | cross-process coordination still unavailable | debug | `path`, `error` |
 | cross-process coordination restored | info | `path` |
 | cross-process coordination already uses another file for this host | warn | `path`, `ignored` |
 | the system clock was set back: a slot further than one interval ahead is ignored | info | `path` |
 | a deferral beyond one hour is capped | warn | `requested_s`, `applied_s` |
+
+Each refusal emits exactly one warning. `throttle.paused` means that the
+interval did not change: the requests in `scope` wait for `pause_ms`, for
+example because the whole server is busy. `throttle.slowdown` means that
+the interval was widened, and `throttle.saturated` that only probes are
+sent. `retry_after_ms` is absent when the server sent no `Retry-After`.
+
+`throttle.summary` counts the refusals received and the refused requests
+sent again. It comes with the first response received at least two minutes
+after the first refusal it counts, and `window_s` is the time since that
+refusal. There is no timer: an application that stops sending requests gets
+no summary for its last refusals.
 
 To diagnose a slow call in an application with a tracing subscriber, enable
 `musicbrainz_api::pipeline=debug,musicbrainz_api::throttle=debug`. Group

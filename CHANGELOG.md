@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- With `tracing`, a refusal that leaves the interval unchanged now emits
+  `throttle.paused`, with the length of the pause, instead of
+  `throttle.slowdown`. This covers a busy server, a suspended search or
+  User-Agent, and an interval already at its maximum. While saturated,
+  `throttle.saturated` is the only warning. Log filters that match
+  `throttle.slowdown` to detect every refusal need updating.
+
+### Added
+
+- The `throttle.slowdown`, `throttle.paused` and `throttle.saturated`
+  events carry `scope`, `zone` and `retry_after_ms`; `throttle.slowdown`
+  also carries `previous_interval_ms`.
+- A `throttle.summary` event, at most every two minutes, counts the
+  refusals and the refused requests sent again.
+
 ## [0.5.7] - 2026-12-22
 
 ### Fixed
