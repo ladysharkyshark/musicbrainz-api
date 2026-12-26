@@ -25,6 +25,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 - A `throttle.summary` event, at most every two minutes, counts the
   refusals and the refused requests sent again.
 
+### Fixed
+
+- With `oauth`, a token lifetime or a stored expiry too large for the clock
+  no longer makes the token due at once. A request then renewed it in a
+  loop until its deadline. Such a token is now renewed only after a `401`.
+
 The transport crates are unchanged.
 
 ## [0.5.7] - 2026-12-22
