@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-26
+
 ### Changed
 
 - With `tracing`, a refusal that leaves the interval unchanged now emits
@@ -22,6 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   also carries `previous_interval_ms`.
 - A `throttle.summary` event, at most every two minutes, counts the
   refusals and the refused requests sent again.
+
+The transport crates are unchanged.
 
 ## [0.5.7] - 2026-12-22
 
@@ -593,7 +597,8 @@ First published version.
   works and URLs (`AreaQuery`, `EventQuery`…), from the search server's
   schemas.
 
-[Unreleased]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/tagwire/musicbrainz-api/compare/v0.5.4...v0.5.5
